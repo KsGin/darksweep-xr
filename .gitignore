@@ -1,0 +1,14 @@
+/.pico-env.json
+/assets/
+local.properties
+.gradle/
+.idea/
+build/
+app/build/
+*.iml
+*.keystore
+*.jks
+.DS_Store
+.vibelab/
+
+.kotlin/
