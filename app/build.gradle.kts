@@ -19,28 +19,26 @@ android {
         ndk { abiFilters.add("arm64-v8a") }
     }
 
-    signingConfigs {
-        create("release") {
-            val ksPath = System.getenv("DARKSWEEP_KEYSTORE_PATH")
-            val ks = if (!ksPath.isNullOrBlank()) file(ksPath) else null
-            if (ks != null && ks.exists()) {
-                storeFile = ks
+    val customKeystorePath = System.getenv("DARKSWEEP_KEYSTORE_PATH")
+    val customKeystoreFile = if (!customKeystorePath.isNullOrBlank()) file(customKeystorePath) else null
+    if (customKeystoreFile != null && customKeystoreFile.exists()) {
+        signingConfigs {
+            create("release") {
+                storeFile = customKeystoreFile
                 storePassword = System.getenv("DARKSWEEP_STORE_PASSWORD") ?: ""
                 keyAlias = System.getenv("DARKSWEEP_KEY_ALIAS") ?: ""
                 keyPassword = System.getenv("DARKSWEEP_KEY_PASSWORD") ?: ""
-            } else {
-                val dbg = signingConfigs.getByName("debug")
-                storeFile = dbg.storeFile
-                storePassword = dbg.storePassword
-                keyAlias = dbg.keyAlias
-                keyPassword = dbg.keyPassword
             }
         }
     }
 
     buildTypes {
         release {
-            signingConfig = signingConfigs.getByName("release")
+            signingConfig = if (customKeystoreFile != null && customKeystoreFile.exists()) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
             isDebuggable = false
             isMinifyEnabled = false
             proguardFiles(
