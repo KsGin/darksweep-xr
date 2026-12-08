@@ -1,12 +1,9 @@
 package com.pico.crimescenecleaner.ui
 
-import android.app.Activity
 import android.content.BroadcastReceiver
 import android.content.Context
-import android.content.ContextWrapper
 import android.content.Intent
 import android.content.IntentFilter
-import android.content.pm.PackageManager
 import android.util.Log
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -24,7 +21,6 @@ import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -39,8 +35,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import com.pico.crimescenecleaner.BuildConfig
 import com.pico.crimescenecleaner.core.EpisodeAnchorFactory
 import com.pico.crimescenecleaner.ecs.ActiveSessionHolder
 import com.pico.crimescenecleaner.ecs.CrimeSceneCoordinator
@@ -68,31 +64,11 @@ import com.pico.spatial.ui.platform.LocalHandControllerHaptic
 import com.pico.spatial.ui.platform.LocalStageUpperLimbRenderModelManager
 import com.pico.spatial.ui.platform.ability.UpperLimbRenderMode
 
-private tailrec fun Context.findActivity(): Activity? = when (this) {
-    is Activity -> this
-    is ContextWrapper -> baseContext.findActivity()
-    else -> null
-}
-
 @Composable
 fun CrimeSceneStage() {
     val context = LocalContext.current
     val haptic = LocalHandControllerHaptic.current
     val upperLimbManager = LocalStageUpperLimbRenderModelManager.current
-
-    LaunchedEffect(Unit) {
-        val activity = context.findActivity()
-        if (activity != null &&
-            ContextCompat.checkSelfPermission(activity, "com.picovr.permission.HAND_TRACKING") !=
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            ActivityCompat.requestPermissions(
-                activity,
-                arrayOf("com.picovr.permission.HAND_TRACKING"),
-                1001,
-            )
-        }
-    }
 
     val careerRepo = remember(context) { CareerProfileRepository(context) }
     var careerProfile by remember(careerRepo) { mutableStateOf(careerRepo.load()) }
@@ -105,6 +81,9 @@ fun CrimeSceneStage() {
     var qaForcedTab by remember { mutableStateOf<String?>(null) }
 
     DisposableEffect(context) {
+        if (!BuildConfig.DEBUG) {
+            return@DisposableEffect onDispose {}
+        }
         val handleQaIntent: (Intent?) -> Unit = handle@{ intent ->
             if (intent == null) return@handle
             val targetEp = intent.getStringExtra("episode")

@@ -253,19 +253,16 @@ class FirstPersonRig(private val anchors: SurfaceAnchorProvider) {
         runCatching {
             val hmdRes = hmdProvider.start()
             val ctrlRes = controllerProvider.start()
-            val handRes = handProvider.start()
             controllerProvider.addControllerActionListener(actionListener)
 
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
             flowScope = scope
             flowJobs.add(scope.launch { controllerProvider.dataFlow.collect { latestCtrlFlow = it } })
-            flowJobs.add(scope.launch { handProvider.dataFlow.collect { latestHandFlow = it } })
 
             Log.i(
                 TAG,
-                "Tracking started: hmd=$hmdRes(${hmdProvider.state}/${hmdProvider.supportState}), " +
-                    "ctrl=$ctrlRes(${controllerProvider.state}/${controllerProvider.supportState}), " +
-                    "hand=$handRes(${handProvider.state}/${handProvider.supportState})",
+                "Tracking started (controller-only): hmd=$hmdRes(${hmdProvider.state}/${hmdProvider.supportState}), " +
+                    "ctrl=$ctrlRes(${controllerProvider.state}/${controllerProvider.supportState})",
             )
         }.onFailure {
             Log.w(TAG, "Tracking start warning: ${it.message}")
@@ -282,7 +279,6 @@ class FirstPersonRig(private val anchors: SurfaceAnchorProvider) {
         runCatching {
             controllerProvider.removeControllerActionListener(actionListener)
             controllerProvider.stop()
-            handProvider.stop()
             hmdProvider.stop()
         }
     }
@@ -483,8 +479,7 @@ class FirstPersonRig(private val anchors: SurfaceAnchorProvider) {
 
         val ctrlData: ControllerTrackingData? =
             runCatching { controllerProvider.latestData }.getOrNull() ?: latestCtrlFlow
-        val handData: HandTrackingData? =
-            runCatching { handProvider.latestData }.getOrNull() ?: latestHandFlow
+        val handData: HandTrackingData? = null
         val actions = latestActions
 
         val leftCtrlPose = ctrlData?.left
@@ -738,15 +733,6 @@ class FirstPersonRig(private val anchors: SurfaceAnchorProvider) {
                 if (sig != lastCtrlRetrySig) {
                     lastCtrlRetrySig = sig
                     Log.i(TAG, "ControllerProvider retry #$retryCount -> $sig")
-                }
-            }
-            val handState = handProvider.state
-            if (handState != DataProvider.State.STARTED) {
-                val res = handProvider.start()
-                val sig = "$res/${handProvider.state}/${handProvider.supportState}"
-                if (sig != lastHandRetrySig) {
-                    lastHandRetrySig = sig
-                    Log.i(TAG, "HandProvider retry #$retryCount -> $sig")
                 }
             }
         }
