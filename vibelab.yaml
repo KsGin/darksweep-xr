@@ -1,7 +1,7 @@
 app:
   id: "7716836544186728463"
-  name: "暗网清道夫 XR"
-  slogan: "在霓虹雨夜潜入四大案发现场，于警用无人机破门前零痕清场并全身而退"
+  name: 暗网清道夫 XR
+  slogan: 在霓虹雨夜潜入四大案发现场，于警用无人机破门前零痕清场并全身而退
   description: |-
     化身游走于赛博霓虹底层与暗网之间的零痕善后特工，接下暗网中介「黑镜」的限时加密契约。在 NCPD 警用巡检无人机破门扫描前的倒计时内，亲手清理现场血迹、回收关键证物、封存转运冷链箱、复原失序家具并覆写安保监控日志，在空间沉浸视界中完成滴水不漏的清场撤离与 S 级法证结案。
 
@@ -13,30 +13,32 @@ app:
     ### 操作方式与适用场景
     支持 PICO 6DoF 双手柄沉浸交互：左摇杆移动、右摇杆转向、扳机键作业/交互、侧键抓取牵引、A/B 键切换工具、X 键触发义眼脉冲扫描、Y 键唤出悬浮战术终端。适合喜欢赛博朋克悬疑氛围、限时策略清理与沉浸式空间交互的玩家在单人 VR 空间中畅玩。
   tags:
-    - "策略解谜"
-  category: "game"
-  icon: "assets/icon.jpg"
-  landscape: "assets/landscape.jpg"
+    - vibelab_server_vibe_app_tag_strategy
+  category: game
+  icon: uri:tos-cn-i-1f2op84boi/e1f38892-84be-4f84-a3a0-9ed04a46ba73.jpg
+  landscape: uri:tos-cn-i-1f2op84boi/afe92323-4a47-4631-9b9f-9eaab7085b47.jpg
   detail_images:
-    - "assets/detail-1.jpg"
-    - "assets/detail-2.jpg"
-    - "assets/detail-3.jpg"
-    - "assets/detail-4.jpg"
-    - "assets/detail-5.jpg"
+    - uri:tos-cn-i-1f2op84boi/df12d210-8e0c-4d1d-ab4c-f5bb412aaceb.jpg
+    - uri:tos-cn-i-1f2op84boi/d6e4639e-dc75-4610-8fb7-4be64514440b.jpg
+    - uri:tos-cn-i-1f2op84boi/823ad56c-cb65-4502-a22b-b15ac1cd2961.jpg
+    - uri:tos-cn-i-1f2op84boi/fad831f9-f082-4f5c-9b3d-02ddad2f8d40.jpg
+    - uri:tos-cn-i-1f2op84boi/5520f9da-bbf1-4398-bc76-d1e855f01a6e.jpg
   videos: []
 version:
-  name: "V1.0.1"
+  name: V1.0.2
   notes: |-
-    - 全面重制第 2 关「码头冷库」撤离外景：新增高精度烘焙 UNIT 07 装甲转运车、液压花纹钢板坡道、3D 波纹海运集装箱及暴雨夜港全景
-    - 升级第 4 关「末班地铁」街景撤离通道与第 3 关「云顶会所」68F VIP 电梯背光 DIN 指示牌，优化冷链封存舱熏黑磨砂玻璃与金属材质
-    - 全面替换 7 类高频近景道具高精度 3D 模型（黄色拧水排污桶、拉链绑带裹尸袋、扎带垃圾袋、枪式监控摄像头、左轮手枪、镂空弓锯、染血抹布）并优化摆位防穿模
-    - 全 4 关真机实测与 90 FPS 流畅稳定性验证通过
+    - 深度优化复杂场景帧率与主线程稳定性：拆分高频主循环解除 ART JIT 编译上限，复用空间音效播放句柄消除水枪/泡沫/无人机巡检触发的音频阻塞抖动
+    - 重构动态血渍渲染与贴图更新管线：切换为 Unlit 透明混合材质并优化分块贴图分辨率与单帧上传节流，大幅降低全场景过绘并提升血渍色泽饱满度
+    - 优化警用无人机巡检与暴风雨光影开销及 90 Hz 材质/变换更新频次，对 4 大关卡场景与道具 3D 资产进行背面剔除、重复材质合并及贴图分级瘦身，显存占用降低约 73%，包体资源体积缩减 40%
+    - 全 4 关复杂视角、水枪清理及无人机巡检真机复测稳锁 90 FPS（Late=0、Stuck=0），GPU 峰值负载显著降低
+  contact_email: imqqyangfan@gmail.com
+  review_notes: 针对评审反馈的复杂场景帧率偏低问题已完成全 4 关性能根因优化（ART JIT、空间音频复用、血渍过绘、动态光与 3D 贴图显存瘦身），重点复杂场景（云顶会所无人机巡检等）真机实测已由掉帧优化至全程稳定 90 FPS，GPU 峰值负载降至 71% 左右。
 build:
-  repo_url: "https://github.com/KsGin/darksweep-xr"
-  repo_visibility: "public"
-  tech_stack: "android_spatial"
-  ai_tool: "Antigravity"
-  ai_model: "Gemini"
+  repo_url: https://github.com/KsGin/darksweep-xr
+  repo_visibility: public
+  tech_stack: android_spatial
+  ai_tool: Antigravity
+  ai_model: Gemini
   features:
-    - "controller_support"
+    - controller_support
   teammates: []

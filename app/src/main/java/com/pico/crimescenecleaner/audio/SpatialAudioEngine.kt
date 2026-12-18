@@ -121,6 +121,7 @@ class LoadedAudioAssets(
 class SpatialAudioEngine(private val assets: LoadedAudioAssets) {
     private var ambientController: AudioPlayerController? = null
     private var voiceoverController: AudioPlayerController? = null
+    private val sfxPool = HashMap<Pair<Long, AudioResource>, AudioPlayerController>()
     private var ambientEntity: Entity? = null
     private var handEntity: Entity? = null
     private var bucketEntity: Entity? = null
@@ -341,8 +342,22 @@ class SpatialAudioEngine(private val assets: LoadedAudioAssets) {
 
     private fun playOneShot(entity: Entity?, res: AudioResource?, volume: Float) {
         if (muted || entity == null || res == null) return
+        val key = entity.id to res
         runCatching {
-            entity.playAudio(res).setVolume(volume)
+            val cached = sfxPool[key]
+            if (cached != null) {
+                cached.setVolume(volume)
+                cached.seekTo(0L)
+                if (cached.play()) return
+                runCatching { cached.close() }
+                sfxPool.remove(key)
+            }
+            val created = entity.prepareAudio(res).apply {
+                setLoop(false)
+                setVolume(volume)
+                play()
+            }
+            sfxPool[key] = created
         }.onFailure {
             Log.w(TAG, "Audio play failed: ${it.message}")
         }
@@ -350,6 +365,13 @@ class SpatialAudioEngine(private val assets: LoadedAudioAssets) {
 
     fun dispose() {
         stopActiveVoiceover()
+        sfxPool.values.forEach { ctrl ->
+            runCatching {
+                ctrl.stop()
+                ctrl.close()
+            }
+        }
+        sfxPool.clear()
         runCatching {
             ambientController?.stop()
             ambientController?.close()

@@ -17,13 +17,13 @@ import com.pico.spatial.core.ecs.TransformComponent
 import com.pico.spatial.core.ecs.resource.BlendingMode
 import com.pico.spatial.core.ecs.resource.MaterialTextureParameter
 import com.pico.spatial.core.ecs.resource.MeshResource
-import com.pico.spatial.core.ecs.resource.PhysicallyBasedMaterial
 import com.pico.spatial.core.ecs.resource.PhysicsMaterialResource
 import com.pico.spatial.core.ecs.resource.ShapeResource
 import com.pico.spatial.core.ecs.resource.TextureCreateOption
 import com.pico.spatial.core.ecs.resource.TextureEncoding
 import com.pico.spatial.core.ecs.resource.TextureMipmapMode
 import com.pico.spatial.core.ecs.resource.TextureResource
+import com.pico.spatial.core.ecs.resource.UnlitMaterial
 import com.pico.spatial.core.ecs.simulation.CollisionInfoDetailLevel
 import com.pico.spatial.core.ecs.simulation.CollisionResponseMode
 import com.pico.spatial.core.math.Color4
@@ -75,7 +75,7 @@ private class TileRuntimeNode(
     val tileW: Float,
     val tileH: Float,
     val entity: Entity,
-    val material: PhysicallyBasedMaterial,
+    val material: UnlitMaterial,
     val bitmap: Bitmap,
     var currentTexture: TextureResource?,
     var lastUploadMs: Long = 0L,
@@ -126,11 +126,11 @@ class ChunkedBloodSurface(
 
                     val tile = BloodMaskTile("${spec.id}_${row}_${col}", TILE_RES, TILE_RES, isFloor = spec.isFloor)
                     val mesh = MeshResource.createPlane(tileW, tileH)
-                    // BlendingMode.FADE multiplies BOTH diffuse & specular by alpha -> zero invisible-box IBL glare on walls/floors while keeping wet liquid gloss!
-                    val material = PhysicallyBasedMaterial.create(BlendingMode.FADE).apply {
+                    // UnlitMaterial(BlendingMode.FADE) avoids full-screen double PBR+IBL evaluation on all 20-36 floor/wall stain quads
+                    // while preserving smooth feathered transparency, vivid crimson/foam/wetness colors, and tone-mapping!
+                    val material = UnlitMaterial.create(BlendingMode.FADE).apply {
                         setBaseColor(Color4.WHITE)
-                        setRoughness(0.055f)
-                        setMetallic(0.06f)
+                        setApplyToneMapping(true)
                         setDepthWrite(false)
                     }
                     val tileEntity = Entity().apply {
@@ -174,7 +174,7 @@ class ChunkedBloodSurface(
         var queued = 0
         for (node in nodes) {
             if (node.tile.hasAnyBlood) {
-                if (node.tile.totalCombinedDirtWeight < 800L && node.tile.residueActiveCount == 0) {
+                if (node.tile.totalCombinedDirtWeight < 350L && node.tile.residueActiveCount == 0) {
                     node.tile.clearBloodOnly()
                     node.entity.enabled = false
                     node.entity.components.get<ModelComponent>()?.isVisible = false
@@ -705,7 +705,7 @@ class ChunkedBloodSurface(
                 anyDirtyRemaining = true
                 continue
             }
-            if (node.tile.hasAnyBlood && node.tile.totalCombinedDirtWeight < 800L && node.tile.residueActiveCount == 0) {
+            if (node.tile.hasAnyBlood && node.tile.totalCombinedDirtWeight < 200L && node.tile.residueActiveCount == 0) {
                 node.tile.clearBloodOnly()
             }
             uploadTileTexture(node, now)
@@ -795,10 +795,10 @@ class ChunkedBloodSurface(
 
     companion object {
         private const val TAG = "CrimeSceneCleaner"
-        const val TILE_RES = 256
-        private const val MIN_UPLOAD_INTERVAL_MS = 55L
-        private const val MIN_RESIDUE_UPLOAD_INTERVAL_MS = 180L
-        private const val MAX_UPLOADS_PER_FRAME = 2
+        const val TILE_RES = 128
+        private const val MIN_UPLOAD_INTERVAL_MS = 85L
+        private const val MIN_RESIDUE_UPLOAD_INTERVAL_MS = 220L
+        private const val MAX_UPLOADS_PER_FRAME = 1
         private const val AUTO_FINISH_CLEAN_RATIO = 0.965
 
         private fun loadPatternFromAsset(context: Context, assetPath: String): PatternStamp? {

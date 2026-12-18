@@ -424,6 +424,9 @@ class CrimeSceneCoordinator(
     private var cctvDroopPitchDeg = 0f
     private var lastContinuousVfxMs = 0L
     private var lastContinuousAudioMs = 0L
+    private var lastSenseHighlightActive: Boolean? = null
+    private var lastShowExtractRing: Boolean? = null
+    private val shadowPoseCache = HashMap<String, FloatArray>()
     @Volatile
     private var qaAutoPlayRequested = false
     @Volatile
@@ -652,6 +655,9 @@ class CrimeSceneCoordinator(
 
     fun attachScene(built: BuiltCrimeScene) {
         sceneAssets = built
+        lastSenseHighlightActive = null
+        lastShowExtractRing = null
+        shadowPoseCache.clear()
         rig.start()
         prevFeetPos = rig.worldFeetPos
         val snapNow = store.current
@@ -966,7 +972,7 @@ class CrimeSceneCoordinator(
         val cur = store.current.overchargeProgress
         if (cur >= 1f) return
         // Dynamic per-episode normalization: ~22% of map blood fills 100% Overcharge (~15% with Overcharge Capacitor!)
-        val denom = (store.current.bloodTotalWeight.toFloat().coerceAtLeast(100_000f) * 0.22f)
+        val denom = (store.current.bloodTotalWeight.toFloat().coerceAtLeast(25_000f) * 0.22f)
         val delta = (cleanedUnits.toFloat() / denom) * upgradeModifiers.overchargeChargeMult
         val next = (cur + delta).coerceIn(0f, 1f)
         store.update { it.copy(overchargeProgress = next) }
@@ -1643,6 +1649,9 @@ class CrimeSceneCoordinator(
         ghostAlignedLastFrame = null
         washerTriggerWasActive = false
         lastHoveredPropId = null
+        lastSenseHighlightActive = null
+        lastShowExtractRing = null
+        shadowPoseCache.clear()
         lastGravCoreMode = -1
         lastWasherLedBucket = -1
         lastFoamLedBucket = -1
@@ -1839,35 +1848,7 @@ class CrimeSceneCoordinator(
         stepDropSettleAnims(dt)
 
         // Living noir rainy storm outside Ep 1 window & Ep 3 Penthouse thunderstorm flashes!
-        val hasStormAtmosphere = assets.hasRainWindow || episodeSpec.id == EpisodeCatalog.EPISODE_3_PENTHOUSE_CLUB.id
-        if (hasStormAtmosphere) {
-            val stormDt = if (cctvTimeSpeedMultiplier > 1.5f) dt * 5.5f else dt
-            val storm = stormDirector.step(stormDt)
-            if (assets.hasRainWindow) {
-                assets.windowRainEntity?.components?.get<TransformComponent>()?.position = Vector3(0f, storm.rainOffsetY, 0f)
-            }
-            if (storm.lightningFlash > 0f || prevStormFlash > 0f) {
-                prevStormFlash = storm.lightningFlash
-                val flash = storm.lightningFlash
-                assets.windowRainMaterial?.apply {
-                    setOpacity((0.56f + flash * 0.36f).coerceIn(0.45f, 0.94f))
-                    setEmissiveColor(Color4(0.62f + flash * 0.38f, 0.78f + flash * 0.22f, 1.0f, 1f))
-                }
-                // Drive crisp cold-blue room lightning flash ONLY when police siren strobe isn't active
-                if (lastPoliceStrobeBucket == -1) {
-                    if (flash > 0.04f) {
-                        if (!assets.atmosphereLightEntity.enabled) assets.atmosphereLightEntity.enabled = true
-                        assets.atmosphereLightComponent.color = Color4(0.74f, 0.86f, 1.0f, 1f)
-                        assets.atmosphereLightComponent.intensity = 1200f + flash * 4600f
-                    } else if (assets.atmosphereLightEntity.enabled) {
-                        assets.atmosphereLightEntity.enabled = false
-                    }
-                }
-            }
-            if (storm.triggerThunderAudio) {
-                assets.audioEngine.playDistantThunder()
-            }
-        }
+        stepStormAtmosphere(dt, assets)
 
         val snap = store.current
         val isGameplayActive = snap.missionPhase == MissionPhase.ACTIVE
@@ -1924,339 +1905,28 @@ class CrimeSceneCoordinator(
             )
         }
 
-        // Keep arrested/failed Police Drone subtly alive & strobing behind the Failure/Arrest Dossier!
-        if (snap.missionPhase == MissionPhase.COMPLETED_FAIL && assets.policeDroneEntity.enabled) {
-            stepPoliceWindowStrobe(dt, assets, fast = false)
-            assets.droneRotorsEntity?.components?.get<TransformComponent>()?.apply {
-                eulerAngles = EulerAngles(0f, (eulerAngles.yaw + dt * 1650f) % 360f, 0f)
-            }
-        }
-
         val playerWorldEarly = Vector3(rig.worldFeetPos.x, 1.0f, rig.worldFeetPos.z)
         val playerYawRadEarly = rig.currentFacingYawRad(input.hmdRotStage)
         val facingFwdXEarly = -sin(playerYawRadEarly)
         val facingFwdZEarly = -cos(playerYawRadEarly)
 
-        // Countdown pressure tick + approaching police sirens & window red/blue strobes during ACTIVE gameplay!
-        if (snap.shiftStarted && isGameplayActive) {
-            elapsedAccum += dt
-            if (elapsedAccum >= 1f) {
-                val addSec = elapsedAccum.toInt()
-                elapsedAccum -= addSec
-                val nextRem = if (snap.timedModeEnabled) {
-                    (snap.remainingSeconds - addSec).coerceAtLeast(0)
-                } else {
-                    snap.remainingSeconds
-                }
-                val nextTier = InspectionEngine.evaluatePressureTier(nextRem, snap.timedModeEnabled, episodeSpec)
-                store.update {
-                    it.copy(
-                        elapsedSeconds = it.elapsedSeconds + addSec,
-                        remainingSeconds = nextRem,
-                        pressureTier = nextTier,
-                    )
-                }
-                if (nextTier == PressureTier.EXPIRED) {
-                    triggerTimeoutBusted(playerWorldEarly, facingFwdXEarly, facingFwdZEarly)
-                    return
-                }
-                if (nextTier == PressureTier.CRITICAL_15S) {
-                    pulseHaptic(HandController.Left, HandControllerHapticType(level = 135, frequency = 165, duration = 35))
-                }
-            }
-            val tierNow = store.current.pressureTier
-            if (snap.timedModeEnabled && store.current.remainingSeconds in 1..60 && !voPolice60sPlayed) {
-                voPolice60sPlayed = true
-                assets.audioEngine.playPolice60sVo()
-            }
-            when (tierNow) {
-                PressureTier.SIREN_45S -> {
-                    assets.audioEngine.playPoliceSiren(volume = 0.40f, minIntervalMs = 5800L)
-                    stepPoliceWindowStrobe(dt, assets, fast = false)
-                }
-                PressureTier.CRITICAL_15S -> {
-                    if (!voPolice15sPlayed) {
-                        voPolice15sPlayed = true
-                        assets.audioEngine.playPolice15sVo()
-                    }
-                    assets.audioEngine.playPoliceSiren(volume = 0.72f, minIntervalMs = 2600L)
-                    stepPoliceWindowStrobe(dt, assets, fast = true)
-                }
-                else -> resetPoliceWindowStrobe(assets)
-            }
-        }
-
-        // Ep 2 Walk-In -18°C Blast Freezer atmospheric cold mist (enabled ONLY when near/inside freezer!)
-        if (episodeSpec.id == EpisodeCatalog.EPISODE_2_DOCK_COLD_STORAGE.id) {
-            val inFreezerZone = playerWorldEarly.x in -8.0f..-1.1f && playerWorldEarly.z in -7.0f..-0.6f
-            assets.particles.updateFreezerMist(
-                active = inFreezerZone && !rig.isInCctvMode,
-                anchorPos = Vector3(-4.5f, 1.15f, -4.1f),
-            )
-        }
-
-        // Live Exit Evac Switch LED status + Blinking Wall CCTV Camera Red REC LED (powers down & droops once hacked!)
-        if (!rig.isInCctvMode) {
-            val hacked = store.current.mechanismCompleted
-            val cctvLedOn = !hacked && ((SystemClock.uptimeMillis() / 650L) % 2L) == 0L
-            if (cctvLedOn != lastCctvLedOn) {
-                lastCctvLedOn = cctvLedOn
-                val c = when {
-                    hacked -> Color4(0.06f, 0.06f, 0.07f, 1f)
-                    cctvLedOn -> Color4(1.0f, 0.14f, 0.14f, 1f)
-                    else -> Color4(0.18f, 0.03f, 0.03f, 1f)
-                }
-                assets.cctvRecLedMaterial?.apply { setBaseColor(c); setEmissiveColor(c) }
-            }
-            val targetDroop = if (hacked) -38f else 0f
-            if (abs(cctvDroopPitchDeg - targetDroop) > 0.1f) {
-                val step = 72f * dt
-                cctvDroopPitchDeg = if (cctvDroopPitchDeg > targetDroop) {
-                    (cctvDroopPitchDeg - step).coerceAtLeast(targetDroop)
-                } else {
-                    (cctvDroopPitchDeg + step).coerceAtMost(targetDroop)
-                }
-                assets.cctvCameraEntity.components.get<TransformComponent>()?.eulerAngles =
-                    EulerAngles(cctvDroopPitchDeg, episodeSpec.cctvPropYawDeg, 0f)
-            }
-        }
-        if (isGameplayActive && store.current.readyForSafeExtraction && !exitReadyCelebrated) {
-            exitReadyCelebrated = true
-            assets.audioEngine.playRadioDispatch()
-            showTransientBanner("📻 验收底线已达成！随时可去玄关【EXIT】撤离，或继续清理冲 S 级！", 3.6f)
-            pulseHaptic(HandController.Left, HandControllerHapticType(level = 160, frequency = 230, duration = 40))
-        }
-        val exitLedBucket = when {
-            !isGameplayActive -> 0
-            store.current.readyForSafeExtraction -> if (sin(policeStrobePhase * 4.5f + elapsedAccum * 5f) > 0f) 2 else 3
-            else -> 1
-        }
-        if (exitLedBucket != lastExitLedBucket) {
-            lastExitLedBucket = exitLedBucket
-            assets.exitLedMaterial?.apply {
-                val c = when (exitLedBucket) {
-                    2 -> Color4(0.14f, 1.0f, 0.56f, 1f)
-                    3 -> Color4(0.08f, 0.72f, 0.38f, 1f)
-                    1 -> Color4(1.0f, 0.68f, 0.14f, 1f)
-                    else -> Color4(0.24f, 0.28f, 0.34f, 1f)
-                }
-                setBaseColor(c)
-                setEmissiveColor(c)
-            }
-        }
-
-        // Cinematic 1st-Person VR Gear & Containment Evacuation Sequence (before cutting to NCPD CCTV)
-        val phaseNow = store.current.missionPhase
-        if (phaseNow == MissionPhase.EXTRACTING_GEAR) {
-            qaWalkPoseSpec?.let { sp ->
-                qaWalkPoseSpec = null
-                qaRealExtractActiveHoldSec = 0f
-                runQaWalkPoseOnFrame(sp)
-                return
-            }
-            if (qaRealExtractRequested) {
-                qaRealExtractRequested = false
-                runQaRealExtractOnFrame(assets)
-                return
-            }
-            stepGearExtractionSequence(
+        // Extracted phase/timer/LED/cutscene/hands/tablet helpers keep updateFrame() well below ART's 16,384-op JIT limit!
+        if (stepTimersLedsAndNonActivePhases(
                 dt = dt,
                 assets = assets,
+                snap = snap,
                 input = input,
+                isGameplayActive = isGameplayActive,
                 worldPosStage = worldPosStage,
-                facingFwdX = facingFwdXEarly,
-                facingFwdZ = facingFwdZEarly,
+                playerWorldEarly = playerWorldEarly,
+                facingFwdXEarly = facingFwdXEarly,
+                facingFwdZEarly = facingFwdZEarly,
             )
-            assets.bloodSurface.tickWetnessEvaporation(dt)
-            assets.bloodSurface.flushDirtyTextures()
+        ) {
             return
         }
 
-        // Cinematic Police Recon Drone Sequence (DRONE_INSPECTION or BUSTED_TIMEOUT)
-        if (phaseNow == MissionPhase.DRONE_INSPECTION || phaseNow == MissionPhase.BUSTED_TIMEOUT) {
-            stepPoliceDroneSequence(
-                dt = dt,
-                assets = assets,
-                hmdPosStage = input.hmdPosStage,
-                hmdRotStage = input.hmdRotStage,
-                worldPosStage = worldPosStage,
-                facingFwdX = facingFwdXEarly,
-                facingFwdZ = facingFwdZEarly,
-                toggleCctvPressed = !input.usingHandTracking && (input.rightTriggerJustPressed || input.aJustPressed || input.bJustPressed),
-            )
-            if (qaDroneShowcaseRequested) {
-                qaDroneShowcaseRequested = false
-                runQaDroneShowcaseOnFrame(assets)
-            }
-            if (qaActiveOpsRequested) {
-                qaActiveOpsRequested = false
-                runQaActiveOpsOnFrame(assets)
-            }
-            qaVerdictPreviewMode?.let { passed ->
-                qaVerdictPreviewMode = null
-                runQaVerdictPreviewOnFrame(passed, assets)
-            }
-            qaToolShowcaseTag?.let { tag ->
-                qaToolShowcaseTag = null
-                runQaToolShowcaseOnFrame(tag, assets)
-            }
-            qaWalkPoseSpec?.let { sp ->
-                qaWalkPoseSpec = null
-                runQaWalkPoseOnFrame(sp)
-            }
-            if (qaRealExtractRequested) {
-                qaRealExtractRequested = false
-                runQaRealExtractOnFrame(assets)
-            }
-            if (qaAutoPlayRequested) {
-                qaAutoPlayRequested = false
-                qaAutoPlayStage = 0
-                qaAutoPlayTimer = 0f
-                Log.i(TAG, "[QA_PLAYTEST] Starting live end-to-end Swan playthrough...")
-            }
-            if (qaAutoPlayStage >= 0) {
-                stepLiveQaAutoPlaytest(dt, assets)
-            }
-            assets.bloodSurface.tickWetnessEvaporation(dt)
-            assets.bloodSurface.flushDirtyTextures()
-            return
-        }
-
-        // 2. Update Left & Right Hands in sceneRoot local space (unified 0-deg parallax cyber-grip across all 4 tools!)
         val rightToolRotStage = input.rightAimRotStage
-        assets.leftHandRoot.components.get<TransformComponent>()?.apply {
-            position = assets.sceneRoot.convertPositionFrom(input.leftHandStagePos, null)
-            quaternion = assets.sceneRoot.convertRotationFrom(input.leftHandStageRot, null)
-        }
-        assets.rightHandRoot.components.get<TransformComponent>()?.apply {
-            position = assets.sceneRoot.convertPositionFrom(input.rightHandStagePos, null)
-            quaternion = assets.sceneRoot.convertRotationFrom(rightToolRotStage, null)
-        }
-
-        // Left-Wrist HUD: cleanly mounted on left inner wrist ONLY when in 1st-person mode (hidden in CCTV feed!)
-        wristHudEntity?.apply {
-            val showWrist = (input.leftTracked || qaToolFireTimerSec > 0f) && !snap.tabletVisible && !rig.isInCctvMode
-            if (enabled != showWrist) {
-                enabled = showWrist
-                onWristVisibleChange?.invoke(showWrist)
-            }
-            if (showWrist) {
-                components.get<TransformComponent>()?.apply {
-                    val watchOffset = if (input.leftTracked) {
-                        input.leftHandStageRot.rotateVector(Vector3(0.03f, 0.115f, 0.055f))
-                    } else {
-                        input.hmdRotStage.rotateVector(Vector3(-0.24f, -0.08f, -0.58f))
-                    }
-                    val watchStagePos = if (input.leftTracked) {
-                        Vector3(
-                            input.leftHandStagePos.x + watchOffset.x,
-                            input.leftHandStagePos.y + watchOffset.y,
-                            input.leftHandStagePos.z + watchOffset.z,
-                        )
-                    } else {
-                        Vector3(
-                            input.hmdPosStage.x + watchOffset.x,
-                            input.hmdPosStage.y + watchOffset.y,
-                            input.hmdPosStage.z + watchOffset.z,
-                        )
-                    }
-                    val watchStageRot = if (input.leftTracked) {
-                        input.leftHandStageRot * EulerAngles(-38f, 16f, 0f).toQuat()
-                    } else {
-                        input.hmdRotStage * EulerAngles(-8f, 18f, 0f).toQuat()
-                    }
-                    position = assets.sceneRoot.convertPositionFrom(watchStagePos, null)
-                    quaternion = assets.sceneRoot.convertRotationFrom(watchStageRot, null)
-                    scaleVector = Vector3(0.54f, 0.54f, 0.54f)
-                }
-            }
-        }
-
-        // Spatial Pop-Up Tablet (Intro / Live Ops / Verdict): Ergonomic 1.18m distance, 1.24x scale, crisp 0.24s spring pop-in,
-        // and smooth lazy head-follow whenever player turns >24 deg away or walks across the room (rock-steady inside deadzone!).
-        if (snap.tabletVisible) {
-            val hmdFwd = input.hmdRotStage.rotateVector(Vector3(0f, 0f, -1f))
-            val headVec = Vec3f(input.hmdPosStage.x, input.hmdPosStage.y, input.hmdPosStage.z)
-            val verticalOff = if (rig.isInCctvMode) {
-                hmdFwd.y.coerceIn(-0.28f, 0.04f) * 0.50f - 0.06f
-            } else {
-                SpatialPopupFollowSolver.EYE_OFFSET_Y_M
-            }
-            val popupRes = if (tabletNeedsAnchor || (input.hmdTracked && !tabletAnchoredWithValidHmd)) {
-                tabletNeedsAnchor = false
-                tabletAnchoredWithValidHmd = input.hmdTracked
-                SpatialPopupFollowSolver.snapToHead(headVec, hmdFwd.x, hmdFwd.z, verticalOff)
-            } else {
-                SpatialPopupFollowSolver.step(tabletPopupState, headVec, hmdFwd.x, hmdFwd.z, dt, verticalOff)
-            }
-            tabletPopupState = popupRes.next
-            val phonePitchDeg = if (rig.isInCctvMode) {
-                (hmdFwd.y.coerceIn(-0.28f, 0.06f) * 20f) - 2f
-            } else {
-                -4f
-            }
-            val phoneStagePos = Vector3(popupRes.renderPos.x, popupRes.renderPos.y, popupRes.renderPos.z)
-            val phoneStageRot = EulerAngles(phonePitchDeg, popupRes.renderYawDeg, 0f).toQuat()
-            val sc = popupRes.renderScale
-            tabletEntity?.components?.get<TransformComponent>()?.apply {
-                position = assets.sceneRoot.convertPositionFrom(phoneStagePos, null)
-                quaternion = assets.sceneRoot.convertRotationFrom(phoneStageRot, null)
-                scaleVector = Vector3(sc, sc, sc)
-            }
-        }
-
-        // Pre-shift Intro Briefing or active Tablet UI: keep right-hand 3D tool hidden so ONLY PICO OS UI pointer is active!
-        if (snap.missionPhase == MissionPhase.INTRO_BRIEFING || snap.tabletVisible) {
-            hideTeleportVisuals()
-            if (assets.pickRayEntity.enabled) setScaleVisible(assets.pickRayEntity, false)
-            if (assets.pickHitDotEntity.enabled) setScaleVisible(assets.pickHitDotEntity, false)
-            if (assets.aimReticleEntity.enabled) setScaleVisible(assets.aimReticleEntity, false)
-            if (assets.waterJetBeamEntity.enabled) setScaleVisible(assets.waterJetBeamEntity, false)
-            if (assets.waterSplashFanEntity.enabled) setScaleVisible(assets.waterSplashFanEntity, false)
-            if (assets.foamSprayBeamEntity.enabled) setScaleVisible(assets.foamSprayBeamEntity, false)
-            if (assets.vacVortexBeamEntity.enabled) setScaleVisible(assets.vacVortexBeamEntity, false)
-            assets.particles.updateGravOrbit(null)
-            if (worldPromptEntity?.enabled == true) worldPromptEntity?.enabled = false
-            if (input.yJustPressed && snap.missionPhase == MissionPhase.ACTIVE) {
-                toggleTablet()
-            }
-            if (qaDroneShowcaseRequested) {
-                qaDroneShowcaseRequested = false
-                runQaDroneShowcaseOnFrame(assets)
-            }
-            if (qaActiveOpsRequested) {
-                qaActiveOpsRequested = false
-                runQaActiveOpsOnFrame(assets)
-            }
-            qaVerdictPreviewMode?.let { passed ->
-                qaVerdictPreviewMode = null
-                runQaVerdictPreviewOnFrame(passed, assets)
-            }
-            qaToolShowcaseTag?.let { tag ->
-                qaToolShowcaseTag = null
-                runQaToolShowcaseOnFrame(tag, assets)
-            }
-            qaWalkPoseSpec?.let { sp ->
-                qaWalkPoseSpec = null
-                runQaWalkPoseOnFrame(sp)
-            }
-            if (qaRealExtractRequested) {
-                qaRealExtractRequested = false
-                runQaRealExtractOnFrame(assets)
-            }
-            if (qaAutoPlayRequested) {
-                qaAutoPlayRequested = false
-                qaAutoPlayStage = 0
-                qaAutoPlayTimer = 0f
-                Log.i(TAG, "[QA_PLAYTEST] Starting live end-to-end Swan playthrough...")
-            }
-            if (qaAutoPlayStage >= 0) {
-                stepLiveQaAutoPlaytest(dt, assets)
-            }
-            assets.bloodSurface.tickWetnessEvaporation(dt)
-            assets.bloodSurface.flushDirtyTextures()
-            return
-        }
 
         // Convert hand poses & unified 0°-offset aim rays directly into Apartment World space with ZERO frame lag!
         val leftHandWorld = rig.stagePointToWorld(input.leftHandStagePos, worldPosStage)
@@ -3643,6 +3313,334 @@ class CrimeSceneCoordinator(
         )
     }
 
+    private fun stepStormAtmosphere(dt: Float, assets: BuiltCrimeScene) {
+        val hasStormAtmosphere = assets.hasRainWindow || episodeSpec.id == EpisodeCatalog.EPISODE_3_PENTHOUSE_CLUB.id
+        if (!hasStormAtmosphere) return
+        val stormDt = if (cctvTimeSpeedMultiplier > 1.5f) dt * 5.5f else dt
+        val storm = stormDirector.step(stormDt)
+        if (assets.hasRainWindow) {
+            assets.windowRainEntity?.components?.get<TransformComponent>()?.position = Vector3(0f, storm.rainOffsetY, 0f)
+        }
+        if (storm.lightningFlash > 0f || prevStormFlash > 0f) {
+            prevStormFlash = storm.lightningFlash
+            val flash = storm.lightningFlash
+            assets.windowRainMaterial?.apply {
+                setOpacity((0.56f + flash * 0.36f).coerceIn(0.45f, 0.94f))
+                setEmissiveColor(Color4(0.62f + flash * 0.38f, 0.78f + flash * 0.22f, 1.0f, 1f))
+            }
+            // Keep atmosphereLightEntity disabled so lightning flashes never trigger a +3ms full-room DirectionalLight PBR pass!
+            if (assets.atmosphereLightEntity.enabled) {
+                assets.atmosphereLightEntity.enabled = false
+            }
+        }
+        if (storm.triggerThunderAudio) {
+            assets.audioEngine.playDistantThunder()
+        }
+    }
+
+    private fun stepTimersLedsAndNonActivePhases(
+        dt: Float,
+        assets: BuiltCrimeScene,
+        snap: GameStateSnapshot,
+        input: com.pico.crimescenecleaner.locomotion.RigInputFrame,
+        isGameplayActive: Boolean,
+        worldPosStage: Vector3,
+        playerWorldEarly: Vector3,
+        facingFwdXEarly: Float,
+        facingFwdZEarly: Float,
+    ): Boolean {
+        if (snap.missionPhase == MissionPhase.COMPLETED_FAIL && assets.policeDroneEntity.enabled) {
+            stepPoliceWindowStrobe(dt, assets, fast = false)
+            assets.droneRotorsEntity?.components?.get<TransformComponent>()?.apply {
+                eulerAngles = EulerAngles(0f, (eulerAngles.yaw + dt * 1650f) % 360f, 0f)
+            }
+        }
+
+        if (snap.shiftStarted && isGameplayActive) {
+            elapsedAccum += dt
+            if (elapsedAccum >= 1f) {
+                val addSec = elapsedAccum.toInt()
+                elapsedAccum -= addSec
+                val nextRem = if (snap.timedModeEnabled) {
+                    (snap.remainingSeconds - addSec).coerceAtLeast(0)
+                } else {
+                    snap.remainingSeconds
+                }
+                val nextTier = InspectionEngine.evaluatePressureTier(nextRem, snap.timedModeEnabled, episodeSpec)
+                store.update {
+                    it.copy(
+                        elapsedSeconds = it.elapsedSeconds + addSec,
+                        remainingSeconds = nextRem,
+                        pressureTier = nextTier,
+                    )
+                }
+                if (nextTier == PressureTier.EXPIRED) {
+                    triggerTimeoutBusted(playerWorldEarly, facingFwdXEarly, facingFwdZEarly)
+                    return true
+                }
+                if (nextTier == PressureTier.CRITICAL_15S) {
+                    pulseHaptic(HandController.Left, HandControllerHapticType(level = 135, frequency = 165, duration = 35))
+                }
+            }
+            val tierNow = store.current.pressureTier
+            if (snap.timedModeEnabled && store.current.remainingSeconds in 1..60 && !voPolice60sPlayed) {
+                voPolice60sPlayed = true
+                assets.audioEngine.playPolice60sVo()
+            }
+            when (tierNow) {
+                PressureTier.SIREN_45S -> {
+                    assets.audioEngine.playPoliceSiren(volume = 0.40f, minIntervalMs = 5800L)
+                    stepPoliceWindowStrobe(dt, assets, fast = false)
+                }
+                PressureTier.CRITICAL_15S -> {
+                    if (!voPolice15sPlayed) {
+                        voPolice15sPlayed = true
+                        assets.audioEngine.playPolice15sVo()
+                    }
+                    assets.audioEngine.playPoliceSiren(volume = 0.72f, minIntervalMs = 2600L)
+                    stepPoliceWindowStrobe(dt, assets, fast = true)
+                }
+                else -> resetPoliceWindowStrobe(assets)
+            }
+        }
+
+        if (episodeSpec.id == EpisodeCatalog.EPISODE_2_DOCK_COLD_STORAGE.id) {
+            val inFreezerZone = playerWorldEarly.x in -8.0f..-1.1f && playerWorldEarly.z in -7.0f..-0.6f
+            assets.particles.updateFreezerMist(
+                active = inFreezerZone && !rig.isInCctvMode,
+                anchorPos = Vector3(-4.5f, 1.15f, -4.1f),
+            )
+        }
+
+        if (!rig.isInCctvMode) {
+            val hacked = store.current.mechanismCompleted
+            val cctvLedOn = !hacked && ((SystemClock.uptimeMillis() / 650L) % 2L) == 0L
+            if (cctvLedOn != lastCctvLedOn) {
+                lastCctvLedOn = cctvLedOn
+                val c = when {
+                    hacked -> Color4(0.06f, 0.06f, 0.07f, 1f)
+                    cctvLedOn -> Color4(1.0f, 0.14f, 0.14f, 1f)
+                    else -> Color4(0.18f, 0.03f, 0.03f, 1f)
+                }
+                assets.cctvRecLedMaterial?.apply { setBaseColor(c); setEmissiveColor(c) }
+            }
+            val targetDroop = if (hacked) -38f else 0f
+            if (abs(cctvDroopPitchDeg - targetDroop) > 0.1f) {
+                val step = 72f * dt
+                cctvDroopPitchDeg = if (cctvDroopPitchDeg > targetDroop) {
+                    (cctvDroopPitchDeg - step).coerceAtLeast(targetDroop)
+                } else {
+                    (cctvDroopPitchDeg + step).coerceAtMost(targetDroop)
+                }
+                assets.cctvCameraEntity.components.get<TransformComponent>()?.eulerAngles =
+                    EulerAngles(cctvDroopPitchDeg, episodeSpec.cctvPropYawDeg, 0f)
+            }
+        }
+        if (isGameplayActive && store.current.readyForSafeExtraction && !exitReadyCelebrated) {
+            exitReadyCelebrated = true
+            assets.audioEngine.playRadioDispatch()
+            showTransientBanner("📻 验收底线已达成！随时可去玄关【EXIT】撤离，或继续清理冲 S 级！", 3.6f)
+            pulseHaptic(HandController.Left, HandControllerHapticType(level = 160, frequency = 230, duration = 40))
+        }
+        val exitLedBucket = when {
+            !isGameplayActive -> 0
+            store.current.readyForSafeExtraction -> if (sin(policeStrobePhase * 4.5f + elapsedAccum * 5f) > 0f) 2 else 3
+            else -> 1
+        }
+        if (exitLedBucket != lastExitLedBucket) {
+            lastExitLedBucket = exitLedBucket
+            assets.exitLedMaterial?.apply {
+                val c = when (exitLedBucket) {
+                    2 -> Color4(0.14f, 1.0f, 0.56f, 1f)
+                    3 -> Color4(0.08f, 0.72f, 0.38f, 1f)
+                    1 -> Color4(1.0f, 0.68f, 0.14f, 1f)
+                    else -> Color4(0.24f, 0.28f, 0.34f, 1f)
+                }
+                setBaseColor(c)
+                setEmissiveColor(c)
+            }
+        }
+
+        val phaseNow = store.current.missionPhase
+        if (phaseNow == MissionPhase.EXTRACTING_GEAR) {
+            qaWalkPoseSpec?.let { sp ->
+                qaWalkPoseSpec = null
+                qaRealExtractActiveHoldSec = 0f
+                runQaWalkPoseOnFrame(sp)
+                return true
+            }
+            if (qaRealExtractRequested) {
+                qaRealExtractRequested = false
+                runQaRealExtractOnFrame(assets)
+                return true
+            }
+            stepGearExtractionSequence(
+                dt = dt,
+                assets = assets,
+                input = input,
+                worldPosStage = worldPosStage,
+                facingFwdX = facingFwdXEarly,
+                facingFwdZ = facingFwdZEarly,
+            )
+            assets.bloodSurface.tickWetnessEvaporation(dt)
+            assets.bloodSurface.flushDirtyTextures()
+            return true
+        }
+
+        if (phaseNow == MissionPhase.DRONE_INSPECTION || phaseNow == MissionPhase.BUSTED_TIMEOUT) {
+            stepPoliceDroneSequence(
+                dt = dt,
+                assets = assets,
+                hmdPosStage = input.hmdPosStage,
+                hmdRotStage = input.hmdRotStage,
+                worldPosStage = worldPosStage,
+                facingFwdX = facingFwdXEarly,
+                facingFwdZ = facingFwdZEarly,
+                toggleCctvPressed = !input.usingHandTracking && (input.rightTriggerJustPressed || input.aJustPressed || input.bJustPressed),
+            )
+            dispatchPendingQaRequests(dt, assets)
+            assets.bloodSurface.tickWetnessEvaporation(dt)
+            assets.bloodSurface.flushDirtyTextures()
+            return true
+        }
+
+        val rightToolRotStage = input.rightAimRotStage
+        assets.leftHandRoot.components.get<TransformComponent>()?.apply {
+            position = assets.sceneRoot.convertPositionFrom(input.leftHandStagePos, null)
+            quaternion = assets.sceneRoot.convertRotationFrom(input.leftHandStageRot, null)
+        }
+        assets.rightHandRoot.components.get<TransformComponent>()?.apply {
+            position = assets.sceneRoot.convertPositionFrom(input.rightHandStagePos, null)
+            quaternion = assets.sceneRoot.convertRotationFrom(rightToolRotStage, null)
+        }
+
+        wristHudEntity?.apply {
+            val showWrist = (input.leftTracked || qaToolFireTimerSec > 0f) && !snap.tabletVisible && !rig.isInCctvMode
+            if (enabled != showWrist) {
+                enabled = showWrist
+                onWristVisibleChange?.invoke(showWrist)
+            }
+            if (showWrist) {
+                components.get<TransformComponent>()?.apply {
+                    val watchOffset = if (input.leftTracked) {
+                        input.leftHandStageRot.rotateVector(Vector3(0.03f, 0.115f, 0.055f))
+                    } else {
+                        input.hmdRotStage.rotateVector(Vector3(-0.24f, -0.08f, -0.58f))
+                    }
+                    val watchStagePos = if (input.leftTracked) {
+                        Vector3(
+                            input.leftHandStagePos.x + watchOffset.x,
+                            input.leftHandStagePos.y + watchOffset.y,
+                            input.leftHandStagePos.z + watchOffset.z,
+                        )
+                    } else {
+                        Vector3(
+                            input.hmdPosStage.x + watchOffset.x,
+                            input.hmdPosStage.y + watchOffset.y,
+                            input.hmdPosStage.z + watchOffset.z,
+                        )
+                    }
+                    val watchStageRot = if (input.leftTracked) {
+                        input.leftHandStageRot * EulerAngles(-38f, 16f, 0f).toQuat()
+                    } else {
+                        input.hmdRotStage * EulerAngles(-8f, 18f, 0f).toQuat()
+                    }
+                    position = assets.sceneRoot.convertPositionFrom(watchStagePos, null)
+                    quaternion = assets.sceneRoot.convertRotationFrom(watchStageRot, null)
+                    scaleVector = Vector3(0.54f, 0.54f, 0.54f)
+                }
+            }
+        }
+
+        if (snap.tabletVisible) {
+            val hmdFwd = input.hmdRotStage.rotateVector(Vector3(0f, 0f, -1f))
+            val headVec = Vec3f(input.hmdPosStage.x, input.hmdPosStage.y, input.hmdPosStage.z)
+            val verticalOff = if (rig.isInCctvMode) {
+                hmdFwd.y.coerceIn(-0.28f, 0.04f) * 0.50f - 0.06f
+            } else {
+                SpatialPopupFollowSolver.EYE_OFFSET_Y_M
+            }
+            val popupRes = if (tabletNeedsAnchor || (input.hmdTracked && !tabletAnchoredWithValidHmd)) {
+                tabletNeedsAnchor = false
+                tabletAnchoredWithValidHmd = input.hmdTracked
+                SpatialPopupFollowSolver.snapToHead(headVec, hmdFwd.x, hmdFwd.z, verticalOff)
+            } else {
+                SpatialPopupFollowSolver.step(tabletPopupState, headVec, hmdFwd.x, hmdFwd.z, dt, verticalOff)
+            }
+            tabletPopupState = popupRes.next
+            val phonePitchDeg = if (rig.isInCctvMode) {
+                (hmdFwd.y.coerceIn(-0.28f, 0.06f) * 20f) - 2f
+            } else {
+                -4f
+            }
+            val phoneStagePos = Vector3(popupRes.renderPos.x, popupRes.renderPos.y, popupRes.renderPos.z)
+            val phoneStageRot = EulerAngles(phonePitchDeg, popupRes.renderYawDeg, 0f).toQuat()
+            val sc = popupRes.renderScale
+            tabletEntity?.components?.get<TransformComponent>()?.apply {
+                position = assets.sceneRoot.convertPositionFrom(phoneStagePos, null)
+                quaternion = assets.sceneRoot.convertRotationFrom(phoneStageRot, null)
+                scaleVector = Vector3(sc, sc, sc)
+            }
+        }
+
+        if (snap.missionPhase == MissionPhase.INTRO_BRIEFING || snap.tabletVisible) {
+            hideTeleportVisuals()
+            if (assets.pickRayEntity.enabled) setScaleVisible(assets.pickRayEntity, false)
+            if (assets.pickHitDotEntity.enabled) setScaleVisible(assets.pickHitDotEntity, false)
+            if (assets.aimReticleEntity.enabled) setScaleVisible(assets.aimReticleEntity, false)
+            if (assets.waterJetBeamEntity.enabled) setScaleVisible(assets.waterJetBeamEntity, false)
+            if (assets.waterSplashFanEntity.enabled) setScaleVisible(assets.waterSplashFanEntity, false)
+            if (assets.foamSprayBeamEntity.enabled) setScaleVisible(assets.foamSprayBeamEntity, false)
+            if (assets.vacVortexBeamEntity.enabled) setScaleVisible(assets.vacVortexBeamEntity, false)
+            assets.particles.updateGravOrbit(null)
+            if (worldPromptEntity?.enabled == true) worldPromptEntity?.enabled = false
+            if (input.yJustPressed && snap.missionPhase == MissionPhase.ACTIVE) {
+                toggleTablet()
+            }
+            dispatchPendingQaRequests(dt, assets)
+            assets.bloodSurface.tickWetnessEvaporation(dt)
+            assets.bloodSurface.flushDirtyTextures()
+            return true
+        }
+        return false
+    }
+
+    private fun dispatchPendingQaRequests(dt: Float, assets: BuiltCrimeScene) {
+        if (qaDroneShowcaseRequested) {
+            qaDroneShowcaseRequested = false
+            runQaDroneShowcaseOnFrame(assets)
+        }
+        if (qaActiveOpsRequested) {
+            qaActiveOpsRequested = false
+            runQaActiveOpsOnFrame(assets)
+        }
+        qaVerdictPreviewMode?.let { passed ->
+            qaVerdictPreviewMode = null
+            runQaVerdictPreviewOnFrame(passed, assets)
+        }
+        qaToolShowcaseTag?.let { tag ->
+            qaToolShowcaseTag = null
+            runQaToolShowcaseOnFrame(tag, assets)
+        }
+        qaWalkPoseSpec?.let { sp ->
+            qaWalkPoseSpec = null
+            runQaWalkPoseOnFrame(sp)
+        }
+        if (qaRealExtractRequested) {
+            qaRealExtractRequested = false
+            runQaRealExtractOnFrame(assets)
+        }
+        if (qaAutoPlayRequested) {
+            qaAutoPlayRequested = false
+            qaAutoPlayStage = 0
+            qaAutoPlayTimer = 0f
+            Log.i(TAG, "[QA_PLAYTEST] Starting live end-to-end Swan playthrough...")
+        }
+        if (qaAutoPlayStage >= 0) {
+            stepLiveQaAutoPlaytest(dt, assets)
+        }
+    }
+
     private data class CleaningFrameResult(
         val isScrubbingNow: Boolean,
         val waterJetActive: Boolean,
@@ -4607,11 +4605,10 @@ class CrimeSceneCoordinator(
                 setEmissiveColor(col)
                 setOpacity(if (fast) 0.82f else 0.68f)
             }
-            if (!assets.atmosphereLightEntity.enabled) assets.atmosphereLightEntity.enabled = true
-            assets.atmosphereLightComponent.color = col
-            assets.atmosphereLightComponent.intensity = if (fast) 2400f else 1450f
-            assets.atmosphereLightEntity.components.get<TransformComponent>()?.eulerAngles =
-                EulerAngles(-36f, (policeStrobePhase * 48f) % 360f, 0f)
+            // Drive siren drama via emissive window strobe + drone red/blue beacons + scan cone without enabling a +3ms full-scene DirectionalLight!
+            if (assets.atmosphereLightEntity.enabled) {
+                assets.atmosphereLightEntity.enabled = false
+            }
         }
     }
 
@@ -5613,6 +5610,8 @@ class CrimeSceneCoordinator(
     private fun refreshTargetRingsAndGhosts(hoveredFurnitureId: String? = null) {
         val assets = sceneAssets ?: return
         val sense = store.current.cleanerSenseActive
+        val senseChanged = (sense != lastSenseHighlightActive)
+        if (senseChanged) lastSenseHighlightActive = sense
         val showGravGuides = ToolPermissionPolicy.canPickOrCarryProps(store.current.activeTool)
         val carriedId = carryingFurniture?.id
         for (p in assets.props) {
@@ -5625,8 +5624,8 @@ class CrimeSceneCoordinator(
                 }
                 p.ringEntity?.let { setScaleVisible(it, show) }
                 p.ghostEntity?.let { setScaleVisible(it, show) }
-            } else if (!p.completed && (p.kind == PropKind.EVIDENCE || p.kind == PropKind.DATA_SHARD)) {
-                // Cyber-Optic Ping illuminates all uncollected Evidence (amber) and Data Shards (cyan-gold) across the room!
+            } else if (senseChanged && !p.completed && (p.kind == PropKind.EVIDENCE || p.kind == PropKind.DATA_SHARD)) {
+                // Only send Material IPC emissive updates when Optic Ping sense flips (zero 90Hz idle churn!)
                 if (sense) {
                     val glow = if (p.kind == PropKind.DATA_SHARD) {
                         Color4(0.14f, 0.96f, 1.0f, 1f)
@@ -5638,30 +5637,46 @@ class CrimeSceneCoordinator(
                     p.highlightMaterials.forEach { it.material.setEmissiveColor(it.baseEmissive) }
                 }
             }
-            // Keep soft horizontal grounded contact shadow locked to each floor prop & hidden while carried/collected!
+            // Keep soft horizontal grounded contact shadow locked to each floor prop — only write Transform IPC when prop moved!
             p.shadowEntity?.let { sh ->
                 val isCarried = (p == carryingFurniture) || (p == carryingBodyProp) || (p.kind == PropKind.BUCKET && holdingBucket)
                 val isHidden = !p.entity.enabled || (p.completed && p.kind != PropKind.FURNITURE)
                 val showShadow = !isCarried && !isHidden
-                if (sh.enabled != showShadow) {
+                val visChanged = sh.enabled != showShadow
+                if (visChanged) {
                     sh.enabled = showShadow
                     setModelVisibleRecursive(sh, showShadow)
                 }
                 if (showShadow) {
                     val ptf = p.entity.components.get<TransformComponent>()
-                    val stf = sh.components.get<TransformComponent>()
-                    if (ptf != null && stf != null) {
-                        stf.position = Vector3(ptf.position.x, p.shadowBaseY, ptf.position.z)
-                        stf.eulerAngles = EulerAngles(-90f, ptf.eulerAngles.yaw, 0f)
+                    if (ptf != null) {
+                        val px = ptf.position.x
+                        val pz = ptf.position.z
+                        val pyaw = ptf.eulerAngles.yaw
+                        val prev = shadowPoseCache[p.id]
+                        if (visChanged || prev == null || abs(px - prev[0]) > 0.001f || abs(pz - prev[1]) > 0.001f || abs(pyaw - prev[2]) > 0.2f) {
+                            sh.components.get<TransformComponent>()?.apply {
+                                position = Vector3(px, p.shadowBaseY, pz)
+                                eulerAngles = EulerAngles(-90f, pyaw, 0f)
+                            }
+                            if (prev == null) {
+                                shadowPoseCache[p.id] = floatArrayOf(px, pz, pyaw)
+                            } else {
+                                prev[0] = px; prev[1] = pz; prev[2] = pyaw
+                            }
+                        }
                     }
                 }
             }
         }
         val showExtract = carryingBody || store.current.bagFillCount > 0 || sense
-        assets.extractionRingEntity.enabled = showExtract
-        setModelVisibleRecursive(assets.extractionRingEntity, showExtract)
-        assets.extractionRingEntity.components.get<TransformComponent>()?.scaleVector =
-            if (showExtract) Vector3(1.35f, 1.0f, 1.35f) else Vector3(0.0001f, 0.0001f, 0.0001f)
+        if (lastShowExtractRing != showExtract) {
+            lastShowExtractRing = showExtract
+            assets.extractionRingEntity.enabled = showExtract
+            setModelVisibleRecursive(assets.extractionRingEntity, showExtract)
+            assets.extractionRingEntity.components.get<TransformComponent>()?.scaleVector =
+                if (showExtract) Vector3(1.35f, 1.0f, 1.35f) else Vector3(0.0001f, 0.0001f, 0.0001f)
+        }
     }
 
     private fun applyToolVisibility(tool: ToolType) {
@@ -5709,10 +5724,14 @@ class CrimeSceneCoordinator(
     }
 
     private fun setScaleVisible(entity: Entity, visible: Boolean) {
+        val targetScale = if (visible) 1f else 0.0001f
+        val tf = entity.components.get<TransformComponent>()
+        if (entity.enabled == visible && tf != null && abs(tf.scaleVector.x - targetScale) < 0.01f) {
+            return
+        }
         if (entity.enabled != visible) entity.enabled = visible
         setModelVisibleRecursive(entity, visible)
-        entity.components.get<TransformComponent>()?.scaleVector =
-            if (visible) Vector3(1f, 1f, 1f) else Vector3(0.0001f, 0.0001f, 0.0001f)
+        tf?.scaleVector = if (visible) Vector3(1f, 1f, 1f) else Vector3(0.0001f, 0.0001f, 0.0001f)
     }
 
     private fun setModelVisibleRecursive(entity: Entity, visible: Boolean) {
